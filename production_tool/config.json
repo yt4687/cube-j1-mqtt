@@ -3,9 +3,14 @@
     "br_pwd": "0123456789AB",
     "mqtt_host": "192.168.1.254",
     "mqtt_port": 1883,
-    "mqtt_user": "user",
-    "mqtt_pass": "passwd",
+    "mqtt_user": "",
+    "mqtt_pass": "",
     "device_id": "cubej1",
     "serial_port": "/dev/ttyS1",
-    "poll_interval": 60
+    "poll_interval": 60,
+    "ntp_server": "",
+    "adb_mode": "persistent",
+    "webui_user": "admin",
+    "webui_password": "",
+    "webui_port": 8080
 }

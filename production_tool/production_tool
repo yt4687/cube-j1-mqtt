@@ -1,52 +1,578 @@
 #!/system/bin/sh
+# shellcheck disable=SC2012,SC2013,SC2015,SC2086
+# (word splitting of the service lists and ls/grep loops is intended)
+#
+# Cube J1 MQTT (fixed) - installer / uninstaller run by the Cube's USB auto-run
+#
+# Designed to reach the same finished state from any starting point:
+#   stock Cube / upstream or fork versions installed / this version re-run /
+#   an earlier run that stopped half-way / gndctrl or firewall left broken /
+#   after a factory reset / USB left in and run at every boot /
+#   sample values still in config.json or wpa_supplicant.conf.
+#
+# Rules it follows:
+#   - stock files are backed up once, before anything touches them, and that
+#     backup is never overwritten (files already edited by other tools are
+#     cleaned back to their stock form; see install_helper.py restock-*)
+#   - a file is only rewritten when its content differs
+#   - every system write happens between one rw remount and the ro remount
+#   - gndctrl is never disabled (it runs Wi-Fi/DHCP, USB auto-run and the
+#     reset button) and is re-enabled if someone else disabled it
+#   - results go to /data/local/cubej1-fixed/install.log and, when the USB
+#     stick can be found, to cubej1_result.txt on the stick
+#
+# Put a file named UNINSTALL next to this script to restore the stock setup.
+#
+# LED at the end:  white x10 = installed   yellow x10 = installed with warnings
+#                  red x10   = failed (/ is always remounted read-only; run
+#                              again to reach the finished state)
+#                  cyan x10  = uninstalled
 
-PT="/tmp/production_tool"
+# Japan time for this script's log and for programs it starts (POSIX TZ
+# string: works without tzdata). The Cube's own setting is set below too.
+TZ=JST-9
+export TZ
 
-# ── ADB settings ──────────────────────────────────────────────────────────────
-setprop service.adb.tcp.port 5555
-setprop persist.adb.tcp.port 5555
-setprop persist.sys.usb.config mtp,adb
-stop adbd
-sleep 1
-start adbd
+# -- paths (CUBEJ_* variables exist only for the off-device test harness) ----
+R="${CUBEJ_TEST_ROOT:-}"
+PY="${CUBEJ_PY:-/usr/bin/python}"
+PT="${CUBEJ_PT:-/tmp/production_tool}"
+[ -f "$PT/mqtt_bridge.py" ] || PT="$(cd "$(dirname "$0")" && pwd)"
 
-# ── Wi-Fi client settings ──────────────────────────────────────────────────────
-cp $PT/wpa_supplicant.conf /data/misc/wifi/wpa_supplicant.conf
-chmod 660 /data/misc/wifi/wpa_supplicant.conf
-chown system:wifi /data/misc/wifi/wpa_supplicant.conf
-wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconfigure
+INIT="$R/system/etc/init"
+LOCAL="$R/data/local"
+STATE="$LOCAL/cubej1-fixed"
+STOCK="$STATE/stock"
+FOREIGN="$STATE/foreign"
+LOG="$STATE/install.log"
+WIFI_CONF="$R/data/misc/wifi/wpa_supplicant.conf"
+FW_CONF="$R/system/etc/iptables_firewall.conf"
+FW_SH="$R/usr/sbin/iptables_firewall.sh"
+HELPER="$PT/install_helper.py"
+VERSION="2026.12.17-fixed1"
+
+# services this tool keeps disabled (rc file name without .rc)
+DISABLE_RC="wisund ndeclite_agent tlsdated sessiond fms fmssecman NDCloudDaemon rds iijschedule transman"
+# init service names behind those rc files (for stop/start)
+DISABLE_SVC="wisund NDEcLiteAgent tlsdated sessiond fms fmssecman NDCloudDaemon rds iijschedule transman"
+# rc files of other forks that fight over /dev/ttyS1, reboot the Cube, turn
+# off the Wi-Fi P2P interface or hold port 8080 (kotarou2211's config_web);
+# moved aside (kept in $FOREIGN)
+FOREIGN_RC="echonet_bridge cube_j1_watchdog disable_p2p_ap cubej1_wifi_recovery config_web"
+FOREIGN_SVC="echonet_bridge cube_j1_watchdog disable_p2p_ap cubej1_wifirec config_web"
+# ports refused on the pairing AP (p2p+) side, IPv4 and IPv6
+FW_POLICY="p2p+:5555,p2p+:8080,p2p+:8883,p2p+:80,p2p+:443,p2p+:8090,p2p+:1883"
+
+WARN=0
+RW=0
+
+mkdir -p "$STOCK" "$FOREIGN" 2>/dev/null
+if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 300000 ]; then
+    mv "$LOG" "$LOG.1"
+fi
+
+log() {
+    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"
+}
+warn() {
+    WARN=$((WARN + 1))
+    log "WARN: $*"
+}
+led() {
+    [ -n "$CUBEJ_NO_LED" ] && return 0
+    sh "$PT/led_effect.sh" "$@" >/dev/null 2>&1
+}
+
+usb_dir() {
+    [ -n "$CUBEJ_USB" ] && { echo "$CUBEJ_USB"; return; }
+    for d in $(grep -i -E 'vfat|exfat|fuse' /proc/mounts 2>/dev/null | awk '{print $2}'); do
+        if [ -f "$d/CubeJMTS.txt" ]; then
+            echo "$d"
+            return
+        fi
+    done
+}
+
+finish() {
+    # $1 = ok|fail|uninstalled ; always leaves / read-only again
+    if [ "$RW" = 1 ]; then
+        mount -o ro,remount / >/dev/null 2>&1
+        RW=0
+    fi
+    sync
+    case "$1" in
+        ok)
+            if [ "$WARN" -gt 0 ]; then result="installed with $WARN warning(s)"; color=yellow
+            else result="installed"; color=white; fi ;;
+        uninstalled) result="uninstalled (reboot to finish)"; color=cyan ;;
+        *) result="FAILED: $2"; color=red ;;
+    esac
+    log "=== result: $result ==="
+    u="$(usb_dir)"
+    if [ -n "$u" ]; then
+        {
+            echo "Cube J1 MQTT $VERSION"
+            echo "$(date '+%Y-%m-%d %H:%M:%S') $result"
+            echo "--- log of this run ---"
+            sed -n "/=== run $RUN_ID /,\$p" "$LOG"
+        } > "$u/cubej1_result.txt" 2>/dev/null
+        sync
+    fi
+    led blink "$color" 10
+    [ "$1" = fail ] && exit 1
+    exit 0
+}
+
+fail() {
+    log "ERROR: $*"
+    finish fail "$*"
+}
+
+remount_rw() {
+    [ "$RW" = 1 ] && return 0
+    mount -o rw,remount / >> "$LOG" 2>&1 || fail "cannot remount / read-write"
+    RW=1
+}
+
+same_file() {
+    [ -f "$1" ] && [ -f "$2" ] || return 1
+    if command -v cmp >/dev/null 2>&1; then
+        cmp -s "$1" "$2"
+    else
+        [ "$(md5sum < "$1")" = "$(md5sum < "$2")" ]
+    fi
+}
+
+# install_file SRC DST MODE : copy only when different, verify, set mode
+install_file() {
+    if same_file "$1" "$2"; then
+        chmod "$3" "$2"
+        log "unchanged: $2"
+        return 1
+    fi
+    cp "$1" "$2.cubej1tmp" || fail "copy failed: $2"
+    same_file "$1" "$2.cubej1tmp" || fail "verify failed: $2"
+    chmod "$3" "$2.cubej1tmp"
+    mv -f "$2.cubej1tmp" "$2" || fail "rename failed: $2"
+    log "written: $2"
+    return 0
+}
+
+helper() {
+    "$PY" "$HELPER" "$@" 2>> "$LOG"
+}
+
+# run_timeout SECONDS CMD... : wpa_cli can hang on this firmware
+run_timeout() {
+    t="$1"; shift
+    "$@" >> "$LOG" 2>&1 &
+    pid=$!
+    ( sleep "$t"; kill "$pid" 2>/dev/null ) &
+    killer=$!
+    wait "$pid"
+    rc=$?
+    kill "$killer" 2>/dev/null
+    return $rc
+}
+
+svc_running() {
+    [ "$(getprop "init.svc.$1")" = running ]
+}
+
+# pids of python processes running a given script path
+pids_of() {
+    for d in /proc/[0-9]*; do
+        c="$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)"
+        case "$c" in
+            *"$1"*) echo "${d#/proc/}" ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# stock backup
+# ---------------------------------------------------------------------------
+
+# earliest copy another tool saved before editing a file (cubeJ1 / hals5412)
+other_backup() {
+    name="$1"
+    [ -f "$LOCAL/stock_$name" ] && { echo "$LOCAL/stock_$name"; return; }
+    for d in $(ls -d "$LOCAL"/cubej1-backup/2* 2>/dev/null | sort); do
+        if [ -f "$d/$name" ]; then
+            echo "$d/$name"
+            return
+        fi
+    done
+}
+
+# backup_stock PATH KIND : KIND = rc | fwconf | fwsh
+backup_stock() {
+    path="$1"; kind="$2"; name="$(basename "$path")"
+    [ -f "$STOCK/$name" ] && return 0
+    src="$(other_backup "$name")"
+    [ -z "$src" ] && src="$path"
+    if [ ! -f "$src" ]; then
+        echo "absent" > "$STOCK/$name.absent"
+        return 0
+    fi
+    case "$kind" in
+        rc)     out="$(helper restock-rc "$src" "$STOCK/$name.tmp")" ;;
+        fwconf) out="$(helper restock-policy "$src" "$STOCK/$name.tmp")" ;;
+        fwsh)   out="$(helper restock-fw-sh "$src" "$STOCK/$name.tmp")" ;;
+    esac
+    [ -s "$STOCK/$name.tmp" ] || { rm -f "$STOCK/$name.tmp"; warn "could not back up $path"; return 1; }
+    mv "$STOCK/$name.tmp" "$STOCK/$name"
+    case "$out" in
+        *RESTOCKED=1*) log "backup: $name from $src (cleaned of earlier edits)" ;;
+        *)             log "backup: $name from $src" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# uninstall
+# ---------------------------------------------------------------------------
+
+uninstall() {
+    log "mode: UNINSTALL"
+    for s in mqtt_ha_bridge cubej_guard cubej_webui; do stop "$s" 2>/dev/null; done
+    for p in $(pids_of "$LOCAL/mqtt_bridge.py") $(pids_of "$LOCAL/cube_guard.py") $(pids_of "$LOCAL/web_ui.py"); do
+        kill "$p" 2>/dev/null
+    done
+    remount_rw
+    rm -f "$INIT/mqtt_ha_bridge.rc" "$INIT/cubej_guard.rc" "$INIT/cubej_webui.rc"
+    for n in $DISABLE_RC gndctrl; do
+        if [ -f "$STOCK/$n.rc" ]; then
+            cp "$STOCK/$n.rc" "$INIT/$n.rc" && chmod 644 "$INIT/$n.rc" && log "restored $n.rc"
+        elif [ -f "$STOCK/$n.rc.absent" ] && [ "$n" != gndctrl ]; then
+            rm -f "$INIT/$n.rc" && log "removed $n.rc (not present before install)"
+        fi
+    done
+    [ -f "$STOCK/iptables_firewall.conf" ] && cp "$STOCK/iptables_firewall.conf" "$FW_CONF" && log "restored firewall conf"
+    [ -f "$STOCK/iptables_firewall.sh" ] && cp "$STOCK/iptables_firewall.sh" "$FW_SH" && chmod 755 "$FW_SH" && log "restored firewall script"
+    mount -o ro,remount / >> "$LOG" 2>&1
+    RW=0
+    rm -f "$LOCAL/mqtt_bridge.py" "$LOCAL/cube_guard.py" "$LOCAL/web_ui.py" "$LOCAL/config.json" \
+          "$LOCAL/config.json.bak" "$LOCAL/led_effect.sh" "$STATE/last_stick_config.json"
+    if [ -f "$STATE/adb_props.txt" ]; then
+        p="$(sed -n 's/^persist.adb.tcp.port=//p' "$STATE/adb_props.txt")"
+        setprop persist.adb.tcp.port "${p:--1}"
+        log "persist.adb.tcp.port restored to '${p:--1}' (adb stays reachable until reboot)"
+        u="$(sed -n 's/^persist.sys.usb.config=//p' "$STATE/adb_props.txt")"
+        if [ -n "$u" ]; then
+            setprop persist.sys.usb.config "$u"
+            log "persist.sys.usb.config restored to '$u'"
+        fi
+    fi
+    if [ -f "$STATE/tz_prop.txt" ]; then
+        tz="$(sed -n 's/^persist.sys.timezone=//p' "$STATE/tz_prop.txt")"
+        # an empty value cannot be set back on older Android; GMT is the
+        # same as "not set" there
+        setprop persist.sys.timezone "${tz:-GMT}"
+        log "persist.sys.timezone restored to '${tz:-GMT}'"
+    fi
+    for s in $DISABLE_SVC; do start "$s" 2>/dev/null; done
+    [ -f "$FW_SH" ] && sh "$FW_SH" -run >> "$LOG" 2>&1
+    log "kept: Wi-Fi settings, logs and $STOCK (needed for a later reinstall)"
+    finish uninstalled
+}
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+
+RUN_ID="$(date '+%Y%m%d%H%M%S')-$$"
+log "=== run $RUN_ID === Cube J1 MQTT $VERSION, source $PT"
+
+for f in mqtt_bridge.py cube_guard.py web_ui.py install_helper.py mqtt_ha_bridge.rc cubej_guard.rc \
+         cubej_webui.rc wisund_disabled.rc ndeclite_disabled.rc led_effect.sh; do
+    [ -f "$PT/$f" ] || fail "missing $PT/$f"
+done
+[ -x "$PY" ] || command -v "$PY" >/dev/null 2>&1 || fail "python not found at $PY"
+
+# what is on the Cube right now (for the log only)
+state=""
+[ -f "$STATE/version" ] && state="$state this:$(cat "$STATE/version")"
+[ -f "$LOCAL/mqtt_bridge.py" ] && ! grep -q "fixed1" "$LOCAL/mqtt_bridge.py" && state="$state other-bridge"
+[ -f "$LOCAL/stock_wisund.rc" ] && state="$state nekomami-cubeJ1"
+[ -d "$LOCAL/cubej1-backup" ] && state="$state hals5412"
+[ -f "$LOCAL/echonet_bridge.py" ] && state="$state rain714"
+[ -f "$LOCAL/cube_j1_watchdog.sh" ] && state="$state ryuya0124"
+[ -f "$LOCAL/config_web.py" ] && state="$state kotarou2211"
+grep -q disabled "$INIT/gndctrl.rc" 2>/dev/null && state="$state gndctrl-DISABLED"
+[ -f "$INIT/gndctrl.rc" ] || state="$state gndctrl-rc-missing"
+log "found:${state:- stock}"
+
+[ -f "$PT/UNINSTALL" ] && uninstall
+
+# -- 1. choose the settings to use ---------------------------------------------
+# The stick's config.json is installed only when it differs from the one
+# installed last time, so settings changed in the web UI survive a reboot
+# with the stick still plugged in.
+LAST_STICK="$STATE/last_stick_config.json"
+INSTALLED_OK=0
+if [ -f "$LOCAL/config.json" ]; then
+    case "$(helper check-config "$LOCAL/config.json")" in *CFG_VALID=1*) INSTALLED_OK=1 ;; esac
+fi
+CFG_SRC=""
+if [ "$INSTALLED_OK" = 1 ] && same_file "$PT/config.json" "$LAST_STICK"; then
+    log "config.json on the stick is unchanged since it was last installed; the installed config.json (may have been edited in the web UI) is kept"
+else
+    eval "$(helper check-config "$PT/config.json")"
+    if [ "$CFG_VALID" != 1 ]; then
+        [ "$INSTALLED_OK" = 1 ] || fail "config.json on the stick is unusable ($CFG_REASON)"
+        warn "config.json on the stick is unusable ($CFG_REASON); the installed config.json is kept"
+    else
+        CFG_SRC="$PT/config.json"
+        [ "$CFG_REASON" = ok ] || warn "config.json: ignored invalid $CFG_REASON (defaults used)"
+        if [ "$BR_VALID" != 1 ] && [ "$INSTALLED_OK" = 1 ]; then
+            case "$(helper check-config "$LOCAL/config.json")" in
+                *BR_VALID=1*)
+                    warn "B-route ID/password on the stick are sample values; the installed config.json (with real ones) is kept"
+                    CFG_SRC="" ;;
+            esac
+        fi
+    fi
+fi
+# the settings in effect from here on
+if [ -n "$CFG_SRC" ]; then
+    eval "$(helper check-config "$CFG_SRC")"
+else
+    eval "$(helper check-config "$LOCAL/config.json")"
+fi
+case ",$FW_POLICY," in
+    *",p2p+:$WEBUI_PORT,"*) ;;
+    *) FW_POLICY="$FW_POLICY,p2p+:$WEBUI_PORT" ;;
+esac
+[ "$MQTT_SAMPLE" = 1 ] && warn "mqtt_host is still the upstream sample value 192.168.1.254"
+[ "$WEBUI_PW_OK" = 1 ] || warn "webui_password is not set (8+ characters): the web UI stays off"
+[ "$BR_VALID" = 1 ] || warn "B-route ID/password are sample values: MQTT works, metering stays off until they are set"
+
+eval "$(helper check-wifi "$PT/wpa_supplicant.conf")"
+
+# -- 2. back up stock files (once) ------------------------------------------
+for n in $DISABLE_RC gndctrl; do backup_stock "$INIT/$n.rc" rc; done
+backup_stock "$FW_CONF" fwconf
+backup_stock "$FW_SH" fwsh
+if [ ! -f "$STATE/adb_props.txt" ]; then
+    {
+        echo "persist.adb.tcp.port=$(getprop persist.adb.tcp.port)"
+        echo "persist.sys.usb.config=$(getprop persist.sys.usb.config)"
+    } > "$STATE/adb_props.txt"
+fi
+if [ ! -f "$STATE/tz_prop.txt" ]; then
+    echo "persist.sys.timezone=$(getprop persist.sys.timezone)" > "$STATE/tz_prop.txt"
+fi
+if [ -f "$WIFI_CONF" ] && [ ! -f "$STOCK/wpa_supplicant.conf" ]; then
+    cp "$WIFI_CONF" "$STOCK/wpa_supplicant.conf" && chmod 600 "$STOCK/wpa_supplicant.conf"
+fi
+
+# -- 3. Wi-Fi -----------------------------------------------------------------
+# The stick's Wi-Fi settings are applied on every run from USB (unlike
+# config.json, the web UI never edits them). Sample or broken settings are
+# not written, so a mistake on the stick cannot cut the Cube off the LAN.
+if [ "$WIFI_VALID" = 1 ]; then
+    install_file "$PT/wpa_supplicant.conf" "$WIFI_CONF" 660
+    chown system:wifi "$WIFI_CONF" 2>/dev/null
+    chmod 660 "$WIFI_CONF"
+    run_timeout 15 wpa_cli -p /data/misc/wifi/sockets -i wlan0 reconfigure \
+        && log "Wi-Fi settings from the stick applied" \
+        || warn "wpa_cli reconfigure did not answer; the Wi-Fi settings from the stick apply after a reboot"
+    sleep 5
+else
+    warn "wpa_supplicant.conf on the stick not used ($WIFI_REASON); current Wi-Fi settings kept"
+fi
+
+# -- 4. programs and settings in /data/local ---------------------------------
+CHANGED=""
+install_file "$PT/mqtt_bridge.py" "$LOCAL/mqtt_bridge.py" 755 && CHANGED="$CHANGED mqtt_ha_bridge"
+install_file "$PT/cube_guard.py" "$LOCAL/cube_guard.py" 755 && CHANGED="$CHANGED cubej_guard"
+install_file "$PT/web_ui.py" "$LOCAL/web_ui.py" 755 && CHANGED="$CHANGED cubej_webui"
+if [ -n "$CFG_SRC" ]; then
+    if [ -f "$LOCAL/config.json" ] && ! same_file "$CFG_SRC" "$LOCAL/config.json"; then
+        cp "$LOCAL/config.json" "$LOCAL/config.json.bak" && chmod 600 "$LOCAL/config.json.bak"
+        log "previous config.json saved as config.json.bak"
+    fi
+    install_file "$CFG_SRC" "$LOCAL/config.json" 600 && CHANGED="$CHANGED mqtt_ha_bridge cubej_guard cubej_webui"
+    cp "$CFG_SRC" "$LAST_STICK" && chmod 600 "$LAST_STICK"
+else
+    chmod 600 "$LOCAL/config.json"
+fi
+install_file "$PT/led_effect.sh" "$LOCAL/led_effect.sh" 755
+echo "$VERSION" > "$STATE/version"
+
+# -- 5. /system: init rc files and firewall ----------------------------------
+remount_rw
+RC_CHANGED=""
+# leftovers of a run that was cut off half-way
+rm -f "$INIT"/*.cubej1tmp "$LOCAL"/*.cubej1tmp "$R/system/etc/"*.cubej1tmp "$R/usr/sbin/"*.cubej1tmp
+
+# 5a. gndctrl must stay enabled
+if [ ! -f "$INIT/gndctrl.rc" ] || grep -q '^[[:space:]]*disabled' "$INIT/gndctrl.rc"; then
+    if [ -f "$STOCK/gndctrl.rc" ] && ! grep -q '^[[:space:]]*disabled' "$STOCK/gndctrl.rc"; then
+        cp "$STOCK/gndctrl.rc" "$INIT/gndctrl.rc"
+    else
+        printf 'service gndctrl /usr/sbin/gndctrl\n    class late_start\n    user root\n    group root\n' > "$INIT/gndctrl.rc"
+    fi
+    chmod 644 "$INIT/gndctrl.rc"
+    warn "gndctrl had been disabled or removed; re-enabled (it runs Wi-Fi, USB auto-run and the reset button)"
+    start gndctrl 2>/dev/null
+fi
+
+# 5b. disable the stock Wi-SUN, cloud and tlsdate services
+for n in $DISABLE_RC; do
+    case "$n" in
+        wisund) fallback="$PT/wisund_disabled.rc" ;;
+        ndeclite_agent) fallback="$PT/ndeclite_disabled.rc" ;;
+        *) fallback="" ;;
+    esac
+    if [ -f "$STOCK/$n.rc" ]; then
+        helper disable-rc "$STOCK/$n.rc" "$STATE/$n.rc.new" >/dev/null \
+            || { rm -f "$STATE/$n.rc.new"; [ -n "$fallback" ] && cp "$fallback" "$STATE/$n.rc.new"; }
+    elif [ -n "$fallback" ]; then
+        cp "$fallback" "$STATE/$n.rc.new"
+    else
+        log "not on this Cube: $n.rc"
+        continue
+    fi
+    [ -f "$STATE/$n.rc.new" ] || { warn "could not build disabled $n.rc"; continue; }
+    install_file "$STATE/$n.rc.new" "$INIT/$n.rc" 644 && RC_CHANGED=1
+    rm -f "$STATE/$n.rc.new"
+done
+
+# 5c. move aside rc files of other forks that conflict with this setup
+set -- $FOREIGN_SVC
+for n in $FOREIGN_RC; do
+    s="$1"; shift
+    if [ -f "$INIT/$n.rc" ]; then
+        stop "$s" 2>/dev/null
+        mv -f "$INIT/$n.rc" "$FOREIGN/$n.rc" && warn "disabled conflicting service $s (rc kept in $FOREIGN)"
+        RC_CHANGED=1
+    fi
+done
+for n in meter_hub ble_monitor kindash; do
+    [ -f "$INIT/$n.rc" ] && log "left as is (no conflict): $n"
+done
+
+# 5d. our services
+install_file "$PT/mqtt_ha_bridge.rc" "$INIT/mqtt_ha_bridge.rc" 644 && RC_CHANGED=1
+install_file "$PT/cubej_guard.rc" "$INIT/cubej_guard.rc" 644 && RC_CHANGED=1
+install_file "$PT/cubej_webui.rc" "$INIT/cubej_webui.rc" 644 && RC_CHANGED=1
+# init skips world-writable rc files ("insecure file"); fix any left by others
+# (toolbox chmod only takes octal modes; every init rc file should be 644)
+for f in "$INIT"/*.rc; do
+    [ -f "$f" ] && chmod 644 "$f"
+done
+
+# 5e. firewall: refuse every service port on the pairing AP side, IPv4 + IPv6
+if [ -f "$STOCK/iptables_firewall.conf" ] && [ -f "$STOCK/iptables_firewall.sh" ]; then
+    if helper set-policy "$STOCK/iptables_firewall.conf" "$STATE/fw.conf.new" "$FW_POLICY" >/dev/null; then
+        install_file "$STATE/fw.conf.new" "$FW_CONF" 644
+    else
+        warn "could not build firewall policy"
+    fi
+    if helper patch-fw-sh "$STOCK/iptables_firewall.sh" "$STATE/fw.sh.new" >/dev/null; then
+        install_file "$STATE/fw.sh.new" "$FW_SH" 755
+    else
+        warn "stock firewall script has an unexpected layout; IPv6 rules not added"
+    fi
+    rm -f "$STATE/fw.conf.new" "$STATE/fw.sh.new"
+else
+    warn "stock firewall files not found; pairing-AP ports are not blocked"
+fi
+
+mount -o ro,remount / >> "$LOG" 2>&1 || warn "could not remount / read-only"
+RW=0
+sync
+
+# -- 6. adb -------------------------------------------------------------------
+case "$ADB_MODE" in
+    persistent) want_svc=5555; want_persist=5555 ;;
+    boot)       want_svc=5555; want_persist=-1 ;;
+    off)        want_svc=-1;   want_persist=-1 ;;
+    *)          ADB_MODE=persistent; want_svc=5555; want_persist=5555 ;;
+esac
+if [ "$(getprop service.adb.tcp.port)" != "$want_svc" ] || [ "$(getprop persist.adb.tcp.port)" != "$want_persist" ]; then
+    setprop service.adb.tcp.port "$want_svc"
+    setprop persist.adb.tcp.port "$want_persist"
+    [ "$want_svc" = 5555 ] && setprop persist.sys.usb.config mtp,adb
+    stop adbd
+    sleep 1
+    start adbd
+    log "adb over TCP: $ADB_MODE"
+else
+    log "adb over TCP already $ADB_MODE"
+fi
+
+# -- 6b. time zone: Japan time, fixed ------------------------------------------
+if [ "$(getprop persist.sys.timezone)" != "Asia/Tokyo" ]; then
+    setprop persist.sys.timezone Asia/Tokyo
+    log "time zone set to Asia/Tokyo"
+fi
+
+# -- 7. stop what was disabled, (re)start our services -----------------------
+for s in $DISABLE_SVC; do stop "$s" 2>/dev/null; done
+[ -f "$FW_SH" ] && sh "$FW_SH" -run >> "$LOG" 2>&1
+
+start_service() {
+    svc="$1"; script="$2"
+    restart=0
+    case " $CHANGED " in *" $svc "*) restart=1 ;; esac
+    running_pids="$(pids_of "$script")"
+    if [ "$restart" = 1 ] || [ -z "$running_pids" ]; then
+        stop "$svc" 2>/dev/null
+        sleep 1
+        for p in $(pids_of "$script"); do kill "$p" 2>/dev/null; done
+        sleep 1
+        start "$svc" 2>/dev/null
+        sleep 3
+        if svc_running "$svc"; then
+            log "started $svc"
+        else
+            # init only reads rc files at boot: on the first install the
+            # service is unknown until the next reboot, so run it directly
+            # for now (the program's own lock stops a second copy later)
+            if command -v setsid >/dev/null 2>&1; then
+                setsid "$PY" "$script" >/dev/null 2>&1 < /dev/null &
+            else
+                "$PY" "$script" >/dev/null 2>&1 < /dev/null &
+            fi
+            log "started $svc directly (init will take over after the next reboot)"
+        fi
+    else
+        log "$svc already running and unchanged"
+    fi
+}
+start_service mqtt_ha_bridge "$LOCAL/mqtt_bridge.py"
+start_service cubej_guard "$LOCAL/cube_guard.py"
+start_service cubej_webui "$LOCAL/web_ui.py"
+
+# -- 8. checks ----------------------------------------------------------------
 sleep 5
+[ -n "$(pids_of "$LOCAL/mqtt_bridge.py")" ] || warn "mqtt_bridge.py is not running (see $LOCAL/mqtt_bridge.log)"
+[ -n "$(pids_of "$LOCAL/cube_guard.py")" ] || warn "cube_guard.py is not running (see $LOCAL/cube_guard.log)"
+[ -n "$(pids_of "$LOCAL/web_ui.py")" ] || warn "web_ui.py is not running (see $LOCAL/web_ui.log)"
+[ "$WEBUI_PW_OK" = 1 ] && log "web UI: http://<this Cube's IP>:$WEBUI_PORT/ (user: see webui_user)"
+grep -q '^[[:space:]]*disabled' "$INIT/gndctrl.rc" 2>/dev/null && warn "gndctrl.rc still disabled"
+p="$(ls -l "$LOCAL/config.json" 2>/dev/null | awk '{print $1}')"
+case "$p" in -rw-------*) ;; *) warn "config.json permissions are $p" ;; esac
+n4="$(iptables -L INPUT -n -v 2>/dev/null | grep -c 'p2p+')"
+n6="$(ip6tables -L INPUT -n -v 2>/dev/null | grep -c 'p2p+')"
+log "firewall rules on p2p+: IPv4 $n4, IPv6 $n6"
+if grep -q 'p2p+' "$FW_CONF" 2>/dev/null && { [ "$n4" = 0 ] || [ "$n6" = 0 ]; }; then
+    warn "pairing-AP firewall rules not active (IPv4 $n4, IPv6 $n6); they are applied at the next boot"
+fi
 
-# ── Install MQTT bridge (persistent, survives USB removal) ────────────────────
+eval "$(helper tcp-probe "$MQTT_HOST" "$MQTT_PORT")"
+[ "$TCP_OK" = 1 ] && log "MQTT broker $MQTT_HOST:$MQTT_PORT reachable" \
+    || warn "MQTT broker $MQTT_HOST:$MQTT_PORT not reachable now"
+if [ "$NTP_SERVER" = none ]; then
+    warn "ntp_server is not set in config.json; the clock is not synchronised"
+else
+    eval "$(helper ntp-probe "$NTP_SERVER")"
+    [ "$NTP_OK" = 1 ] && log "NTP $NTP_SERVER answers (offset ${NTP_OFFSET}s, stratum $NTP_STRATUM)" \
+        || warn "NTP server $NTP_SERVER did not answer; clock not synchronised"
+fi
 
-# copy config and bridge script to /data/local (always writable)
-cp $PT/config.json    /data/local/config.json
-cp $PT/mqtt_bridge.py /data/local/mqtt_bridge.py
-chmod 755 /data/local/mqtt_bridge.py
+[ -n "$RC_CHANGED" ] && log "init rc files changed: they are read at boot; the services above already run, a reboot is not required"
 
-# make root filesystem writable so we can update init RC files
-mount -o rw,remount /
-
-# disable wisund (it holds /dev/ttyS1 and blocks our bridge)
-cp $PT/wisund_disabled.rc /system/etc/init/wisund.rc
-
-# disable ndeclite_agent (depends on wisund socket, not needed)
-cp $PT/ndeclite_disabled.rc /system/etc/init/ndeclite_agent.rc
-
-# install our MQTT bridge as an init service (auto-start on next boot)
-cp $PT/mqtt_ha_bridge.rc /system/etc/init/mqtt_ha_bridge.rc
-
-# ── Stop conflicting services immediately ──────────────────────────────────────
-stop wisund
-stop NDEcLiteAgent
-sleep 2
-
-# ── Start MQTT bridge immediately via init (survives USB removal and reboot) ───
-stop mqtt_ha_bridge 2>/dev/null || true
-sleep 1
-start mqtt_ha_bridge
-
-# ── Finish LED (blink white) ───────────────────────────────────────────────
-cp $PT/led_effect.sh /data/local/led_effect.sh
-chmod 755 /data/local/led_effect.sh
-/data/local/led_effect.sh blink white 10
+finish ok
